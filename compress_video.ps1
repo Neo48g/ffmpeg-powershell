@@ -182,8 +182,9 @@ function Show-PresetsMenu {
 $script:LogsFolder = [string]$global:Cfg.LogsFolder
 $script:ErrorLogFile = Join-Path $script:LogsFolder "compression_errors.log"
 $script:NoProgressTimeoutSec = 300     # секунд без прогресса => процесс считается зависшим
-# $script:MaxRuntimeSec = 7200          # максимальное время обработки одного файла (сек)
+$script:MaxRuntimeSec = 7200           # максимальное время обработки одного файла (сек)
 $script:SlowFrameWarnRatio = 5         # предупреждение, если на обработку 1 секунды видео уходит более N секунд реального времени
+$script:TwoPassDuration = 0.0          # длительность текущего видео для расчёта процента прогресса
 
 # Значения можно переопределить в global_config.json: NoProgressTimeoutSec / MaxRuntimeSec / SlowFrameWarnRatio
 if ($null -ne $global:Cfg.NoProgressTimeoutSec) { $script:NoProgressTimeoutSec = [int]$global:Cfg.NoProgressTimeoutSec }
@@ -310,15 +311,159 @@ function Show-VMAFMenu {
 }
 
 # --- Сжатие до целевого размера файла (двухпроходное кодирование по битрейту) ---
+# Двухпроходный режим поддерживают только x264/x265. У libsvtav1 (AV1) второй проход
+# не работает: статистика первого прохода не пишется (создаётся пустой stats-файл),
+# и pass 2 падает с ошибкой "Invalid stats file size" / "Error configuring encoder parameters".
+# Поэтому для AV1 двухпроходное сжатие эмулируется: один проход ABR + замеры фактического
+# размера + при необходимости повтор с пересчитанным битрейтом (Adjust-AV1ToTargetSize).
+function Test-TwoPassEncoder {
+    param([string]$Encoder)
+    return ($Encoder -ne "libsvtav1")
+}
+
+# Подбор битрейта для AV1 под целевой размер в один проход (эмуляция двухпроходного режима).
+# Цель — не «втиснуть файл ровно в лимит», а занять 65–90% лимита: так качество максимально,
+# но остаётся запас, чтобы файл гарантированно не превысил ограничение.
+# Логика:
+#   1) Первая попытка кодируется с битрейтом под ~78% лимита (середина целевого диапазона).
+#      AV1 при чистом VBR (-b:v без -maxrate) обычно недобирает запрошенный битрейт на сценах
+#      со средней/низкой сложностью — поэтому реальный файл получается меньше расчётного
+#      (например, 130 МБ исходник → ~3 МБ вместо 15,6 МБ запроса).
+#   2) По фактическому размеру считается эффективность кодировщика (факт/запрос) и пересчитывается
+#      битрейт под ~82% лимита; повтор до 3 попыток.
+#   3) Если после всех попыток файл всё же больше лимита — финальная попытка строго под лимитом
+#      (как раньше), чтобы результат никогда не превышал «Max file size».
+# $MaxAttempts — общее число обычных попыток.
+function Adjust-AV1ToTargetSize {
+    param([string]$SrcPath, [string]$OutPath, [int]$StartBitrateK, [int]$MinBitrateK,
+          [double]$TargetBytes, [double]$AudioBits, [double]$Duration, [int]$MaxAttempts = 3)
+    $audioEstBits = if ($AudioBits -gt 0) { [math]::Min($AudioBits, 128.0 * 1000.0) } else { 0.0 }  # оценка AAC-аудио (бит/сек)
+    $targetFrac   = 0.78   # доля лимита, которую занимаем при первой попытке (диапазон цели 65–90%)
+    # Бюджет видео (бит/сек) при заданной доле лимита минус аудио
+    $videoBudgetK = { param($frac) [math]::Max(1.0, (($TargetBytes * $frac * 8.0 / $Duration) - $audioEstBits) / 1000.0) }
+    $bk = [int][math]::Max($MinBitrateK, [math]::Floor((& $videoBudgetK $targetFrac)))
+    $curBytes = 0.0
+    for ($try = 1; $try -le $MaxAttempts; $try++) {
+        Remove-Item $OutPath -Force -ErrorAction SilentlyContinue
+        Write-Host "  -> $('Single-pass compression'): pass $try/$MaxAttempts | $('Video bitrate'): ${bk} kbps" -ForegroundColor Cyan
+        $ok = Invoke-SinglePassEncode -SrcPath $SrcPath -OutPath $OutPath -VideoBitrateK $bk -AudioBits $AudioBits -Stage "AV1 target-size pass $try/$MaxAttempts"
+        if (-not $ok) { return $false }
+        $curBytes = (Get-Item $OutPath).Length
+        $usedPct  = [math]::Round($curBytes / $TargetBytes * 100, 1)
+        Write-Host "     $('Max file size') <= $($TargetBytes / 1MB) MB | $('Result size'): $([math]::Round($curBytes / 1MB, 2)) MB ($usedPct%)" -ForegroundColor DarkGray
+        # Целевой диапазон 65–90% лимита: попали — останавливаемся (качество уже максимальное в рамках запаса)
+        if ($curBytes -ge $TargetBytes * 0.65 -and $curBytes -le $TargetBytes * 0.90) { return $true }
+        if ($try -eq $MaxAttempts) { break }
+        # Пересчёт битрейта под ~82% лимита с учётом фактической эффективности кодировщика:
+        # eff = фактический размер / предсказанный по запрошенному битрейту (<1 при недоборе VBR)
+        $predictedBytes = ($bk * 1000.0 + $audioEstBits) * $Duration / 8.0
+        $eff = if ($predictedBytes -gt 0) { [math]::Max(0.2, [math]::Min(3.0, $curBytes / $predictedBytes)) } else { 1.0 }
+        $wantK = & $videoBudgetK 0.82
+        $newBk = [int][math]::Max($MinBitrateK, [math]::Floor($wantK / $eff))
+        # Ограничиваем рост/падение одного шага ×4, чтобы не перескочить лимит за одну итерацию
+        if ($newBk -gt $bk * 4) { $newBk = $bk * 4 }
+        if ($newBk -lt $bk * 0.25) { $newBk = [int][math]::Max($MinBitrateK, [math]::Floor($bk * 0.25)) }
+        if ($newBk -eq $bk) { $newBk = [int][math]::Max($MinBitrateK, [math]::Floor($bk * 1.05)) }  # защита от зацикливания
+        $bk = $newBk
+    }
+    # Файл вышел за лимит — финальная страховочная попытка строго под лимитом (битрейт под ~95%)
+    if ($curBytes -gt $TargetBytes) {
+        $allowK = [math]::Max(1, (($TargetBytes * 0.95 * 8.0 / $Duration) - $audioEstBits) / 1000.0)
+        $videoCurK = [math]::Max(1, (($curBytes * 8.0) / $Duration) - $audioEstBits / 1000.0)
+        $bk = [int][math]::Max($MinBitrateK, [math]::Floor($allowK * ($bk / $videoCurK)))
+        Write-Host "  -> $('Over limit, final safety pass'): $('Video bitrate'): ${bk} kbps" -ForegroundColor Yellow
+        Remove-Item $OutPath -Force -ErrorAction SilentlyContinue
+        $ok = Invoke-SinglePassEncode -SrcPath $SrcPath -OutPath $OutPath -VideoBitrateK $bk -AudioBits $AudioBits -Stage "AV1 target-size safety pass"
+        if (-not $ok) { return $false }
+    }
+    return $true
+}
+
+# Запуск одного кодирования ffmpeg (без -pass). Возвращает $true, если создан непустой файл.
+function Invoke-SinglePassEncode {
+    param([string]$SrcPath, [string]$OutPath, [int]$VideoBitrateK, [double]$AudioBits, [string]$Stage)
+    $vCodec = switch ($script:codec) { "h265" {"libx265"} "av1" {"libsvtav1"} default {"libx264"} }
+    $presetArg = "-preset $(Resolve-SpeedPreset -Encoder $vCodec)"
+    # Аудио: битрейт не должен превышать возможности AAC (макс ~320 кбит/с на канал,
+    # для стерео разумный потолок 320k) — иначе ffmpeg шлёт предупреждение
+    # "Too many bits ... per frame requested, clamping to max".
+    $abk = [math]::Min(320, [int]($AudioBits / 1000))
+    $aArgs = if ($AudioBits -gt 0) { "-c:a aac -b:a ${abk}k" } else { "-an" }
+    $bk = [int]$VideoBitrateK
+    # libsvtav1 НЕ принимает -maxrate/-bufsize: при равных -b:v они интерпретируются как CBR
+    # и кодировщик падает ("Max Bitrate only supported with CRF mode" /
+    # "CBR Rate control is currently not supported ... use VBR mode" /
+    # "Max Bitrate must be greater than Target Bitrate"). Для AV1 используем чистый VBR (-b:v).
+    $vbvArgs = if ($vCodec -eq "libsvtav1") { "" } else { " -maxrate ${bk}k -bufsize $([int]($bk * 2))k" }
+    $args = "-hide_banner -loglevel info -i `"$SrcPath`" -c:v $vCodec $presetArg -b:v ${bk}k$vbvArgs $aArgs -y `"$OutPath`""
+    $logFile = Join-Path $env:TEMP "ffmpeg_comp_single.txt"
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $proc = Start-Process -FilePath "ffmpeg" -ArgumentList $args -RedirectStandardError $logFile -PassThru -NoNewWindow
+    $lastLogSize = 0; $lastOutSize = 0; $lastProgressAt = $sw.Elapsed
+    $slowWarnState = @{ LastWarnAt = [DateTime]::MinValue }   # состояние предупреждения о медленных кадрах
+    while (-not $proc.HasExited) {
+        $currentTime = 0
+        if (Test-Path $logFile) {
+            try {
+                foreach ($line in @(Get-Content $logFile -Tail 5 -ErrorAction SilentlyContinue)) {
+                    if ($line -match 'time=(\d+):(\d+):(\d+(?:\.\d+)?)') {
+                        $currentTime = [int]$matches[1]*3600 + [int]$matches[2]*60 + [double]$matches[3]
+                    }
+                }
+            } catch {}
+        }
+        $percent = 0
+        if ($script:TwoPassDuration -gt 0) { $percent = [math]::Min(100, ($currentTime / $script:TwoPassDuration) * 100) }
+        $status = "$Stage | $('Time'): $($sw.Elapsed.ToString('hh\:mm\:ss'))"
+        if ($script:TwoPassDuration -gt 0) { $status += " | $('Progress'): $([math]::Round($percent, 1))%" }
+        Write-Progress -Activity "('Compression'): $(Split-Path $OutPath -Leaf)" -Status $status -PercentComplete $percent -Id 1
+        Warn-IfSlowProcessing -ElapsedSec $sw.Elapsed.TotalSeconds -ProcessedVideoSec $currentTime -Ref $slowWarnState -Stage $Stage
+        $logSize = 0; $outSize = 0
+        try { if (Test-Path $logFile) { $logSize = (Get-Item $logFile).Length } } catch {}
+        try { if (Test-Path $OutPath) { $outSize = (Get-Item $OutPath).Length } } catch {}
+        if ($currentTime -gt 0 -or $logSize -ne $lastLogSize -or $outSize -ne $lastOutSize) {
+            $lastLogSize = $logSize; $lastOutSize = $outSize
+            $lastProgressAt = $sw.Elapsed
+        } elseif ($sw.Elapsed.TotalSeconds -gt $script:MaxRuntimeSec) {
+            Write-Host "`n  [!] $('Process hung detected: max runtime exceeded'). $('Stopping FFmpeg...')" -ForegroundColor Red
+            try { & taskkill /F /T /PID $proc.Id 2>$null | Out-Null; $proc.Kill() } catch {}
+            break
+        } elseif (($sw.Elapsed - $lastProgressAt).TotalSeconds -gt $script:NoProgressTimeoutSec) {
+            Write-Host "`n  [!] $('Process hung detected: no progress for') $([int]$script:NoProgressTimeoutSec)$(' s'). $('Stopping FFmpeg...')" -ForegroundColor Red
+            try { & taskkill /F /T /PID $proc.Id 2>$null | Out-Null; $proc.Kill() } catch {}
+            break
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    Write-Progress -Activity "('Compression'): $(Split-Path $OutPath -Leaf)" -Completed -Id 1
+    $ok = (Test-Path $OutPath) -and ((Get-Item $OutPath).Length -gt 0)
+    if (-not $ok) {
+        $savedLog = Save-FFmpegLogToRoot -SourceLog $logFile -Stage "single-pass_error" -SrcName (Split-Path $OutPath -Leaf)
+        Write-ErrorLog -Type "ERROR" -FileName $SrcPath -Details (
+            "Stage: $Stage failed | Video bitrate: ${bk} kbps`n" +
+            "Command: ffmpeg $args`n" +
+            $(if ($savedLog) { "Full FFmpeg log saved to: $savedLog`n" } else { "" }) +
+            "Last FFmpeg output:`n" + (Get-FFmpegTail -Path $logFile)
+        ) | Out-Null
+    }
+    return $ok
+}
+
 # Возвращает строку аргументов ffmpeg для одного прохода; $PassNum = 1 или 2.
 function Build-TwoPassArgs {
     param([int]$VideoBitrateK, [double]$AudioBitrateK, [int]$PassNum, [string]$PassLogFile)
     $vCodec = switch ($script:codec) { "h265" {"libx265"} "av1" {"libsvtav1"} default {"libx264"} }
     # Пресет скорости берём из настройки [3]; для libsvtav1 допустимы только числа 0..10 (см. Resolve-SpeedPreset)
     $presetArg = "-preset $(Resolve-SpeedPreset -Encoder $vCodec)"
-    $aArgs = if ($AudioBitrateK -gt 0) { "-c:a aac -b:a ${AudioBitrateK}k" } else { "-an" }
+    # AAC имеет практический потолок битрейта (~320k для стерео) — выше ffmpeg клампит с предупреждением
+    $abk = [math]::Min(320, [int]$AudioBitrateK)
+    $aArgs = if ($AudioBitrateK -gt 0) { "-c:a aac -b:a ${abk}k" } else { "-an" }
     $passLogArg = if ($PassLogFile) { " -passlogfile `"$PassLogFile`"" } else { "" }
-    return "-c:v $vCodec $presetArg -b:v ${VideoBitrateK}k -maxrate ${VideoBitrateK}k -bufsize $([int]($VideoBitrateK * 2))k -pass $PassNum$passLogArg $aArgs"
+    # Для AV1 не передаём -maxrate/-bufsize (равный -b:v трактуется SVT-AV1 как CBR и отклоняется);
+    # двухпроходный режим для libsvtav1 здесь не используется — вызывающий код перенаправляет AV1
+    # в Adjust-AV1ToTargetSize (см. Invoke-TwoPassToTargetSize / Test-TwoPassEncoder).
+    $vbvArgs = if ($vCodec -eq "libsvtav1") { "" } else { " -maxrate ${VideoBitrateK}k -bufsize $([int]($VideoBitrateK * 2))k" }
+    return "-c:v $vCodec $presetArg -b:v ${VideoBitrateK}k$vbvArgs -pass $PassNum$passLogArg $aArgs"
 }
 
 # Двухпроходное сжатие до целевого размера. Возвращает $true при успехе.
@@ -333,6 +478,19 @@ function Invoke-TwoPassToTargetSize {
     $videoTotalK  = [int][math]::Floor(($targetBits / $duration - $audioBits) / 1000.0)
     $minVideoKbps = if ($Meta.width -ge 1920) { 300 } elseif ($Meta.width -ge 1280) { 200 } else { 120 }
     if ($videoTotalK -lt $minVideoKbps) { $videoTotalK = $minVideoKbps }
+
+    $vCodec = switch ($script:codec) { "h265" {"libx265"} "av1" {"libsvtav1"} default {"libx264"} }
+    $script:TwoPassDuration = $duration   # длительность для расчёта процента прогресса
+
+    # libsvtav1 не поддерживает настоящий двухпроходный режим (-pass): pass 2 падает с
+    # "Invalid stats file size". Для AV1 используем эмуляцию — однократное ABR-кодирование
+    # с замером результата и повторным пересчётом битрейта, если файл вышел за лимит.
+    if (-not (Test-TwoPassEncoder -Encoder $vCodec)) {
+        Write-Host "  -> $('AV1 two-pass is not supported by libsvtav1; using single-pass target-size mode')" -ForegroundColor Yellow
+        return Adjust-AV1ToTargetSize -SrcPath $SrcPath -OutPath $OutPath -StartBitrateK $videoTotalK `
+            -MinBitrateK $minVideoKbps -TargetBytes ([math]::Floor($TargetMB * 1MB)) `
+            -AudioBits $audioBits -Duration $duration
+    }
 
     # Разделение видео-битрейта между проходами: первый проход — анализ (stats), второй — финальный файл
     $pass1K = [int][math]::Max(120, $videoTotalK * 0.4); $pass2K = $videoTotalK
@@ -1017,3 +1175,8 @@ if ($initialDrop.Count -gt 0) { Add-FilesToQueue -Paths $initialDrop | Out-Null 
         '9' { break MainLoop }
     }
 } while ($true)
+
+# Скрипт завершён (exit / break MainLoop). Если запущен из Хаба через "& $path",
+# return здесь отдаёт управление обратно в меню Хаба. Без этой строки хаб-цикл
+# запускал бы окно сжатия по кругу, и "окно сжатия" казалось незакрытым/нерабочим.
+return

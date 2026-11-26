@@ -100,3 +100,6 @@ do {
     Write-Host "`n  $('Press Enter to continue...')" -ForegroundColor Gray
     Read-Host
 } while ($true)
+
+# Return control to the hub when this script finishes (prevents re-launch loops).
+return

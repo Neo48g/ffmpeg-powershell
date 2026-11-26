@@ -532,7 +532,12 @@ do {
         # Проверка установленных зависимостей перед запуском процесса
         if (-not (Test-ProcessDependencies -Choice $choice)) { continue }
         $path = Join-Path $ScriptDir $scripts[$choice]
-        if (Test-Path $path) { & $path }
+        if (Test-Path $path) {
+            & $path
+            # Если дочерний скрипт завершается через exit (например, ошибка конфигурации),
+            # хаб тоже должен корректно закрыться, а не уйти в бесконечный цикл с пустым выбором.
+            if ($LASTEXITCODE -ne $null -and $LASTEXITCODE -ge 0) { exit $LASTEXITCODE }
+        }
         else { Write-Host "`n  [!] $('Script not found'): $path" -ForegroundColor Red; Start-Sleep 2 }
     } else {
         switch ($choice) {

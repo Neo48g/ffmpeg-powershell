@@ -768,3 +768,5 @@ do {
         Start-Sleep 1
     }
 } while ($true)
+# Return control to the hub when this script finishes (prevents re-launch loops).
+return
